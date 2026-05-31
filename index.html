@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>UNNC Interactive Cloth</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { overflow:hidden; background:#000; font-family:'Georgia','Noto Serif SC',serif; user-select:none; -webkit-user-select:none; }
+  canvas { display:block; position:fixed; top:0; left:0; }
+  #video { display:none; }
+  #loading {
+    position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+    background:rgba(0,0,0,0.92); z-index:100; color:#fff; transition:opacity .6s; pointer-events:none;
+  }
+  #loading.hidden { opacity:0; }
+  .spinner { width:40px; height:40px; border:2px solid rgba(255,255,255,.2); border-top-color:#fff; border-radius:50%; animation:spin .8s linear infinite; margin-bottom:20px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  #loading p { font-size:14px; letter-spacing:.1em; opacity:.7; }
+  #hint {
+    position:fixed; bottom:40px; left:50%; transform:translateX(-50%); color:#fff; font-size:15px;
+    letter-spacing:.06em; pointer-events:none; transition:opacity 1.5s; z-index:10; opacity:.7;
+    text-shadow:0 0 20px rgba(0,0,0,.6);
+  }
+  #hint.fade { opacity:0; }
+  #status {
+    position:fixed; top:20px; right:24px; color:#fff; font-size:11px; letter-spacing:.05em;
+    opacity:.4; z-index:10; pointer-events:none;
+  }
+</style>
+</head>
+<body>
+<video id="video" autoplay playsinline></video>
+<div id="loading"><div class="spinner"></div><p>INITIALIZING</p></div>
+<div id="hint">Reach toward the cloth area &amp; pinch to lift</div>
+<div id="status"></div>
+
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.js" crossorigin="anonymous"></script>
+
+<script type="module">
+import * as THREE from 'three';
+
+const video = document.getElementById('video');
+const loadingEl = document.getElementById('loading');
+const hintEl = document.getElementById('hint');
+const statusEl = document.getElementById('status');
+
+const WORLD_H = 10;
+const PINCH_THRESHOLD = 0.06;
+const GRAB_RADIUS = 1.5;
+const DAMPING = 0.985;
+const GRAVITY_V = 0.018;
+const CONSTRAINT_ITERS = 5;
+
+let worldW, worldH, clothW, clothH;
+let hand = null;
+let mouse = null;
+let clothMesh, bgMesh, logoMesh;
+let particles = [];
+let constraints = [];
+let videoTexture;
+let scene, camera, renderer;
+let logoTexture;
+
+function initScene() {
+  const aspect = window.innerWidth / window.innerHeight;
+  worldW = WORLD_H * aspect;
+  worldH = WORLD_H;
+  clothW = worldW * 0.44;
+  clothH = worldH * 0.50;
+
+  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  document.body.appendChild(renderer.domElement);
+
+  scene = new THREE.Scene();
+  camera = new THREE.OrthographicCamera(-worldW/2, worldW/2, worldH/2, -worldH/2, -5, 5);
+  camera.position.z = 2;
+
+  scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+  const dir = new THREE.DirectionalLight(0xffffff, 0.55);
+  dir.position.set(3, 4, 5);
+  scene.add(dir);
+}
+
+function createBackground() {
+  const geo = new THREE.PlaneGeometry(worldW, worldH);
+  bgMesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0x0a0f18 }));
+  bgMesh.position.z = -1.5;
+  bgMesh.renderOrder = 0;
+  scene.add(bgMesh);
+}
+
+function createLogoTexture() {
+  const sz = 512;
+  const c = document.createElement('canvas');
+  c.width = sz; c.height = sz * 1.12;
+  const ctx = c.getContext('2d');
+
+  const cx = sz / 2, cy = sz * 0.40;
+  const sw = sz * 0.48, sh = sz * 0.56;
+  const topY = cy - sh/2, botY = cy + sh/2;
+  const lx = cx - sw/2, rx = cx + sw/2;
+  const cp = sh * 0.28;
+
+  // Shield shape
+  ctx.beginPath();
+  ctx.moveTo(cx, topY);
+  ctx.lineTo(rx, topY + cp);
+  ctx.lineTo(rx - sw*0.06, botY - sh*0.08);
+  ctx.quadraticCurveTo(rx + sw*0.02, botY, cx, botY);
+  ctx.quadraticCurveTo(lx - sw*0.02, botY, lx + sw*0.06, botY - sh*0.08);
+  ctx.lineTo(lx, topY + cp);
+  ctx.closePath();
+
+  const grad = ctx.createLinearGradient(cx - sw/2, topY, cx + sw/2, botY);
+  grad.addColorStop(0, '#1a3a5c');
+  grad.addColorStop(0.35, '#0d2b45');
+  grad.addColorStop(0.7, '#0a3d2e');
+  grad.addColorStop(1, '#072e1f');
+  ctx.fillStyle = grad;
+  ctx.fill();
+  ctx.strokeStyle = '#c8a84e';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // Inner gold border
+  ctx.save(); ctx.clip();
+  ctx.strokeStyle = '#c8a84e';
+  ctx.lineWidth = 1;
+  const ins = 10;
+  ctx.beginPath();
+  ctx.moveTo(cx, topY + ins*2);
+  ctx.lineTo(rx - ins, topY + cp + ins);
+  ctx.lineTo(rx - sw*0.06 - ins*0.6, botY - sh*0.08 - ins);
+  ctx.quadraticCurveTo(rx + sw*0.02 - ins, botY - ins, cx, botY - ins);
+  ctx.quadraticCurveTo(lx - sw*0.02 + ins, botY - ins, lx + sw*0.06 + ins*0.6, botY - sh*0.08 - ins);
+  ctx.lineTo(lx + ins, topY + cp + ins);
+  ctx.closePath();
+  ctx.stroke();
+
+  // Main tower
+  const ccx = cx, ccy = cy + sh*0.02;
+  const tw = sw * 0.22, th = sh * 0.40;
+  ctx.fillStyle = '#e8e0d0';
+  ctx.fillRect(ccx - tw/2, ccy - th*0.45, tw, th);
+
+  // Battlements main
+  const bmw = tw * 0.28, bmh = th * 0.12;
+  for (let bx = ccx - tw/2; bx < ccx + tw/2 - bmw*0.2; bx += bmw * 1.1) {
+    ctx.fillRect(bx, ccy - th*0.45 - bmh, bmw * 0.82, bmh);
+  }
+
+  // Side towers
+  const stw = sw * 0.13, sth = sh * 0.26;
+  ctx.fillStyle = '#ddd6c8';
+  const slx = ccx - tw/2 - stw*1.4, srx = ccx + tw/2 + stw*0.4;
+  ctx.fillRect(slx, ccy - sth*0.5, stw, sth);
+  ctx.fillRect(srx, ccy - sth*0.5, stw, sth);
+  for (let bx = slx; bx <= slx + stw - 2; bx += stw*0.45) {
+    ctx.fillRect(bx, ccy - sth*0.5 - bmh, stw*0.35, bmh);
+    ctx.fillRect(bx + (srx - slx), ccy - sth*0.5 - bmh, stw*0.35, bmh);
+  }
+
+  // Arched gate
+  const gw = tw * 0.4, gh = th * 0.35;
+  ctx.fillStyle = '#1a2a3a';
+  ctx.beginPath();
+  ctx.moveTo(ccx - gw/2, ccy + th*0.05);
+  ctx.lineTo(ccx - gw/2, ccy - gh*0.5);
+  ctx.quadraticCurveTo(ccx, ccy - gh*0.5 - gw*0.4, ccx + gw/2, ccy - gh*0.5);
+  ctx.lineTo(ccx + gw/2, ccy + th*0.05);
+  ctx.closePath();
+  ctx.fill();
+
+  // Round window
+  ctx.beginPath();
+  ctx.arc(ccx, ccy - th*0.15, tw*0.1, 0, Math.PI*2);
+  ctx.fill();
+
+  // Vertical cross line
+  ctx.strokeStyle = 'rgba(200,168,78,0.12)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx, topY + cp*0.8);
+  ctx.lineTo(cx, botY - sh*0.05);
+  ctx.stroke();
+  ctx.restore();
+
+  // Title text
+  ctx.fillStyle = '#c8a84e';
+  ctx.font = Math.floor(sz*0.035) + 'px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('THE  UNIVERSITY  OF', cx, topY - sh*0.08);
+
+  // NOTTINGHAM
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold ' + Math.floor(sz*0.08) + 'px Georgia, serif';
+  ctx.fillText('NOTTINGHAM', cx, botY + sh*0.14);
+
+  // Chinese name
+  ctx.fillStyle = '#c8a84e';
+  ctx.font = Math.floor(sz*0.052) + 'px "Noto Serif SC", "SimSun", serif';
+  ctx.fillText('宁波诺丁汉大学', cx, botY + sh*0.24);
+
+  // Subtitle
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.font = Math.floor(sz*0.024) + 'px Georgia, serif';
+  ctx.fillText('UK  -  CHINA  -  MALAYSIA', cx, botY + sh*0.32);
+
+  return new THREE.CanvasTexture(c);
+}
+
+function createCloth() {
+  const segsX = 20, segsY = 16;
+  const restX = clothW / segsX;
+  const restY = clothH / segsY;
+
+  particles = [];
+  for (let i = 0; i <= segsY; i++) {
+    for (let j = 0; j <= segsX; j++) {
+      const x = (j / segsX - 0.5) * clothW;
+      const y = (0.5 - i / segsY) * clothH;
+      particles.push({
+        pos: new THREE.Vector3(x, y, 0),
+        old: new THREE.Vector3(x, y, 0),
+        pinned: i === 0
+      });
+    }
+  }
+
+  const idx = (i, j) => i * (segsX + 1) + j;
+
+  constraints = [];
+  // Structural - horizontal
+  for (let i = 0; i <= segsY; i++) {
+    for (let j = 0; j < segsX; j++) {
+      constraints.push({ a: idx(i,j), b: idx(i,j+1), rest: restX });
+    }
+  }
+  // Structural - vertical
+  for (let i = 0; i < segsY; i++) {
+    for (let j = 0; j <= segsX; j++) {
+      constraints.push({ a: idx(i,j), b: idx(i+1,j), rest: restY });
+    }
+  }
+  // Shear
+  for (let i = 0; i < segsY; i++) {
+    for (let j = 0; j < segsX; j++) {
+      const diag = Math.sqrt(restX*restX + restY*restY);
+      constraints.push({ a: idx(i,j), b: idx(i+1,j+1), rest: diag });
+      constraints.push({ a: idx(i,j+1), b: idx(i+1,j), rest: diag });
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  const vc = particles.length;
+  const posArr = new Float32Array(vc * 3);
+  const uvArr = new Float32Array(vc * 2);
+
+  for (let k = 0; k < vc; k++) {
+    const p = particles[k];
+    posArr[k*3] = p.pos.x;
+    posArr[k*3+1] = p.pos.y;
+    posArr[k*3+2] = p.pos.z;
+    uvArr[k*2] = (p.pos.x + worldW/2) / worldW;
+    uvArr[k*2+1] = (p.pos.y + worldH/2) / worldH;
+  }
+
+  const indices = [];
+  for (let i = 0; i < segsY; i++) {
+    for (let j = 0; j < segsX; j++) {
+      const a = idx(i,j), b = idx(i,j+1), c = idx(i+1,j), d = idx(i+1,j+1);
+      indices.push(a, b, c, b, d, c);
+    }
+  }
+
+  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+
+  const mat = new THREE.MeshStandardMaterial({
+    map: videoTexture,
+    roughness: 0.55,
+    metalness: 0.03,
+    side: THREE.DoubleSide,
+    color: 0xffffff
+  });
+
+  clothMesh = new THREE.Mesh(geo, mat);
+  clothMesh.position.z = 0;
+  clothMesh.renderOrder = 2;
+  clothMesh.material.depthWrite = true;
+  scene.add(clothMesh);
+}
+
+function createLogoPlane() {
+  const geo = new THREE.PlaneGeometry(clothW, clothH);
+  const mat = new THREE.MeshBasicMaterial({ map: logoTexture, transparent: true, opacity: 0.92 });
+  logoMesh = new THREE.Mesh(geo, mat);
+  logoMesh.position.z = -0.18;
+  logoMesh.renderOrder = 1;
+  scene.add(logoMesh);
+}
+
+function applyInteraction() {
+  let ix = null, iy = null, grabbing = false;
+
+  if (hand && hand.present) {
+    ix = (hand.x - 0.5) * worldW;
+    iy = (0.5 - hand.y) * worldH;
+    grabbing = hand.pinch;
+  } else if (mouse && mouse.down) {
+    ix = (mouse.x / window.innerWidth - 0.5) * worldW;
+    iy = (0.5 - mouse.y / window.innerHeight) * worldH;
+    grabbing = true;
+  }
+
+  if (ix === null) return;
+
+  const inRangeX = Math.abs(ix) < clothW/2 + GRAB_RADIUS;
+  const inRangeY = Math.abs(iy) < clothH/2 + GRAB_RADIUS;
+  if (!inRangeX || !inRangeY) return;
+
+  const r2 = GRAB_RADIUS * GRAB_RADIUS;
+  const str = grabbing ? 0.13 : 0.03;
+
+  for (const p of particles) {
+    if (p.pinned) continue;
+    const dx = p.pos.x - ix;
+    const dy = p.pos.y - iy;
+    const d2 = dx*dx + dy*dy;
+    if (d2 < r2) {
+      const f = (1 - Math.sqrt(d2) / GRAB_RADIUS) * str;
+      if (grabbing) {
+        p.pos.x += (ix - p.pos.x) * f;
+        p.pos.y += (iy + 0.7 - p.pos.y) * f;
+        p.pos.z += (0.8 - p.pos.z) * f;
+      } else {
+        p.pos.z += f * 0.12;
+        p.pos.y += f * 0.04;
+      }
+    }
+  }
+}
+
+function updatePhysics() {
+  for (const p of particles) {
+    if (p.pinned) continue;
+    const vx = (p.pos.x - p.old.x) * DAMPING;
+    const vy = (p.pos.y - p.old.y) * DAMPING;
+    const vz = (p.pos.z - p.old.z) * DAMPING;
+    p.old.set(p.pos.x, p.pos.y, p.pos.z);
+    p.pos.x += vx;
+    p.pos.y += vy - GRAVITY_V;
+    p.pos.z += vz;
+  }
+
+  applyInteraction();
+
+  for (let iter = 0; iter < CONSTRAINT_ITERS; iter++) {
+    for (const c of constraints) {
+      const pa = particles[c.a], pb = particles[c.b];
+      const dx = pb.pos.x - pa.pos.x;
+      const dy = pb.pos.y - pa.pos.y;
+      const dz = pb.pos.z - pa.pos.z;
+      const dist = Math.sqrt(dx*dx + dy*dy + dz*dz) || 1e-8;
+      const correction = (dist - c.rest) / dist * 0.5;
+      const cx = dx * correction, cy = dy * correction, cz = dz * correction;
+      if (!pa.pinned) { pa.pos.x += cx; pa.pos.y += cy; pa.pos.z += cz; }
+      if (!pb.pinned) { pb.pos.x -= cx; pb.pos.y -= cy; pb.pos.z -= cz; }
+    }
+  }
+
+  const posAttr = clothMesh.geometry.attributes.position;
+  for (let k = 0; k < particles.length; k++) {
+    const p = particles[k];
+    posAttr.array[k*3] = p.pos.x;
+    posAttr.array[k*3+1] = p.pos.y;
+    posAttr.array[k*3+2] = p.pos.z;
+  }
+  posAttr.needsUpdate = true;
+  clothMesh.geometry.computeVertexNormals();
+}
+
+function detectPinch(lm) {
+  const dx = lm[4].x - lm[8].x;
+  const dy = lm[4].y - lm[8].y;
+  return Math.sqrt(dx*dx + dy*dy) < PINCH_THRESHOLD;
+}
+
+async function initCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: 1280, height: 720, facingMode: 'user' }
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+
+async function initMediaPipe() {
+  const { Hands } = window;
+  const hands = new Hands({
+    locateFile: (f) => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/' + f
+  });
+  hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.7,
+    minTrackingConfidence: 0.5
+  });
+
+  hands.onResults((results) => {
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+      const lm = results.multiHandLandmarks[0];
+      const pinch = detectPinch(lm);
+      const gx = (lm[4].x + lm[8].x) / 2;
+      const gy = (lm[4].y + lm[8].y) / 2;
+      hand = { x: 1 - gx, y: gy, pinch, present: true };
+    } else {
+      hand = { x: 0.5, y: 0.5, pinch: false, present: false };
+    }
+  });
+
+  async function process() {
+    if (video.readyState >= 2) {
+      await hands.send({ image: video });
+    }
+    requestAnimationFrame(process);
+  }
+  process();
+  statusEl.textContent = 'GESTURE ACTIVE';
+}
+
+function initVideoTexture() {
+  videoTexture = new THREE.VideoTexture(video);
+  videoTexture.minFilter = THREE.LinearFilter;
+  videoTexture.magFilter = THREE.LinearFilter;
+  videoTexture.colorSpace = THREE.SRGBColorSpace;
+}
+
+function initMouseEvents() {
+  const getPos = (e) => {
+    const cx = e.touches ? e.touches[0].clientX : e.clientX;
+    const cy = e.touches ? e.touches[0].clientY : e.clientY;
+    return { x: cx, y: cy };
+  };
+
+  window.addEventListener('mousedown', (e) => { mouse = { ...getPos(e), down: true }; });
+  window.addEventListener('mousemove', (e) => {
+    if (mouse && mouse.down) { mouse.x = e.clientX; mouse.y = e.clientY; }
+  });
+  window.addEventListener('mouseup', () => { if (mouse) mouse.down = false; });
+  window.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    mouse = { ...getPos(e), down: true };
+  }, { passive: false });
+  window.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    if (mouse && mouse.down) { const p = getPos(e); mouse.x = p.x; mouse.y = p.y; }
+  }, { passive: false });
+  window.addEventListener('touchend', () => { if (mouse) mouse.down = false; });
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  updatePhysics();
+  renderer.render(scene, camera);
+}
+
+window.addEventListener('resize', () => {
+  const aspect = window.innerWidth / window.innerHeight;
+  worldW = WORLD_H * aspect;
+  camera.left = -worldW/2;
+  camera.right = worldW/2;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  if (bgMesh) {
+    bgMesh.geometry.dispose();
+    bgMesh.geometry = new THREE.PlaneGeometry(worldW, worldH);
+  }
+});
+
+async function main() {
+  try {
+    initScene();
+    initMouseEvents();
+
+    let hasCamera = false;
+    try {
+      await initCamera();
+      hasCamera = true;
+      initVideoTexture();
+    } catch (e) {
+      console.warn('Camera unavailable, using mouse fallback');
+      statusEl.textContent = 'MOUSE MODE';
+    }
+
+    createBackground();
+    if (hasCamera) {
+      bgMesh.material = new THREE.MeshBasicMaterial({ map: videoTexture });
+    }
+
+    logoTexture = createLogoTexture();
+    logoTexture.minFilter = THREE.LinearFilter;
+    logoTexture.colorSpace = THREE.SRGBColorSpace;
+    createLogoPlane();
+
+    if (!hasCamera) {
+      const fc = document.createElement('canvas');
+      fc.width = 512; fc.height = 512;
+      const fctx = fc.getContext('2d');
+      const fgrad = fctx.createRadialGradient(256,200,50,256,400,500);
+      fgrad.addColorStop(0, '#1a2a3a');
+      fgrad.addColorStop(1, '#050a10');
+      fctx.fillStyle = fgrad;
+      fctx.fillRect(0,0,512,512);
+      videoTexture = new THREE.CanvasTexture(fc);
+      videoTexture.colorSpace = THREE.SRGBColorSpace;
+    }
+    createCloth();
+
+    if (hasCamera) {
+      try {
+        await initMediaPipe();
+      } catch (e) {
+        console.warn('MediaPipe init failed, mouse only');
+        statusEl.textContent = 'MOUSE MODE';
+      }
+    }
+
+    loadingEl.classList.add('hidden');
+    setTimeout(() => { loadingEl.style.display = 'none'; }, 600);
+
+    setTimeout(() => { hintEl.classList.add('fade'); }, 8000);
+    hintEl.addEventListener('click', () => { hintEl.classList.add('fade'); });
+
+    animate();
+  } catch (e) {
+    loadingEl.innerHTML = '<p style="color:#c88">Error: ' + e.message + '</p><p style="margin-top:12px;font-size:12px;opacity:.5">Please allow camera access and refresh</p>';
+    console.error(e);
+  }
+}
+
+main();
+</script>
+</body>
+</html>
